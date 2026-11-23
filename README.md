@@ -130,6 +130,13 @@ failing quietly. Enter the plan's end date in the options and you get a
 warning a month ahead. The API-calls sensor shows how much of the monthly
 allowance this integration has used.
 
+If Tuya rejects the access token ("token invalid", "token expired"), the
+integration connects again and retries the call once, and logs a warning. That
+happens when a token refresh fails halfway, for instance during a short
+network outage: tuya-connector-python then sends every later call without a
+token and never recovers by itself. Before 0.5.1 only a restart of Home
+Assistant got the locks back.
+
 ## A code per booking
 
 The pattern this was built for: a guesthouse where every booking gets its own

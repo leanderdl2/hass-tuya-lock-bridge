@@ -74,6 +74,15 @@ class TuyaAuthError(TuyaLockError):
     """Credentials were refused."""
 
 
+# Tuya's "token invalid" (1010) and "token expired" (1011). The token itself is
+# the problem, not the credentials: a fresh connect() fixes it. This happens
+# when tuya-connector-python 0.1.2 fails to refresh an expired token - it
+# blanks the access token before the refresh request, so if that one request
+# fails (a network hiccup) every later call goes out without a token and Tuya
+# answers 1010, and the library never tries again by itself.
+TOKEN_ERROR_CODES = (1010, 1011)
+
+
 class TuyaSubscriptionError(TuyaAuthError):
     """The project's cloud development plan has run out (code 28841002).
 
@@ -246,25 +255,37 @@ class TuyaLockApi:
             raise TuyaAuthError(f"could not {what}: {msg}", code)
         raise TuyaLockError(f"could not {what}: {msg}", code)
 
-    def _get(self, path: str, params: dict | None = None, what: str = "read") -> Any:
+    def _call(self, method: str, path: str, arg: dict | None, what: str) -> Any:
+        """One API call; on a token error, connect again and retry once.
+
+        A rejected token means Tuya did nothing with the request, so sending it
+        again is safe, also for writes.
+        """
         with self._lock:
-            self.calls += 1
-            return self._check(self._client().get(path, params), what).get("result")
+            for attempt in (1, 2):
+                self.calls += 1
+                client = self._client()
+                resp = client.delete(path) if method == "delete" else getattr(client, method)(path, arg)
+                try:
+                    return self._check(resp, what).get("result")
+                except TuyaAuthError as err:
+                    if attempt == 2 or err.code not in TOKEN_ERROR_CODES:
+                        raise
+                    _LOGGER.warning("Tuya rejected the token (%s) while trying to %s; connecting again", err.code, what)
+                    self._api = None
+            raise AssertionError("unreachable")
+
+    def _get(self, path: str, params: dict | None = None, what: str = "read") -> Any:
+        return self._call("get", path, params, what)
 
     def _post(self, path: str, body: dict | None = None, what: str = "write") -> Any:
-        with self._lock:
-            self.calls += 1
-            return self._check(self._client().post(path, body), what).get("result")
+        return self._call("post", path, body, what)
 
     def _put(self, path: str, body: dict | None = None, what: str = "update") -> Any:
-        with self._lock:
-            self.calls += 1
-            return self._check(self._client().put(path, body), what).get("result")
+        return self._call("put", path, body, what)
 
     def _delete(self, path: str, what: str = "delete") -> Any:
-        with self._lock:
-            self.calls += 1
-            return self._check(self._client().delete(path), what).get("result")
+        return self._call("delete", path, None, what)
 
     def _ticket(self, device_id: str) -> tuple[str, str]:
         """(ticket_id, plain 16-char ticket key).
