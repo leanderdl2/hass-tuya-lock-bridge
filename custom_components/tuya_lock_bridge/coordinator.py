@@ -29,6 +29,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .api import (
+    DP_TO_TYPE,
     LOG_METHODS,
     TuyaAuthError,
     TuyaDevice,
@@ -77,6 +78,13 @@ EXPIRY_WARNING_DAYS = 30
 # force_members(). A change made in the Tuya app shows up within this window.
 MEMBERS_INTERVAL = 6 * 3600
 
+# An unlock reported by push and the same unlock read from the log later are
+# one event. The keypad's clock drifts, so they are matched loosely.
+PUSH_MATCH_WINDOW = 180
+# Status codes that start with unlock_ but describe a change of settings, not
+# a door being opened.
+NOT_AN_UNLOCK = ("method", "request", "switch", "_set", "_ble_", "user")
+
 SIGNAL_RING = f"{DOMAIN}_ring"
 SIGNAL_ALARM = f"{DOMAIN}_alarm"
 
@@ -104,10 +112,45 @@ def code_confirmed(code: dict[str, Any]) -> bool:
     return code.get("phase") == 2
 
 
+def push_unlock_method(code: str) -> str | None:
+    """The unlock method behind a pushed status code, or None when the code
+    is not an opening (unlock_method_create and the like)."""
+    if not code.startswith("unlock_") or any(part in code for part in NOT_AN_UNLOCK):
+        return None
+    if code in LOG_METHODS:
+        return LOG_METHODS[code]
+    if f"{code}_kit" in LOG_METHODS:
+        return LOG_METHODS[f"{code}_kit"]
+    if code in DP_TO_TYPE:
+        return DP_TO_TYPE[code]
+    name = code.removeprefix("unlock_").removesuffix("_kit")
+    if name in ("app", "remote", "phone_remote"):
+        return "app"
+    if name in ("temporary", "dynamic", "offline_pd"):
+        return "temporary"
+    return name
+
+
+def push_stamp(raw: Any) -> int:
+    """Seconds since the epoch from a push 't' (milliseconds or seconds);
+    now when it is missing or implausible."""
+    now = int(time.time())
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return now
+    if value > 10**12:
+        value //= 1000
+    return value if abs(now - value) < 600 else now
+
+
 def summarise_unlock(log: dict[str, Any], codes_by_sn: dict[int, str]) -> dict[str, Any]:
     status = log.get("status") or {}
     method_code = status.get("code") or ""
-    method = LOG_METHODS.get(method_code, method_code)
+    # Logs seen in the wild carry the plain DP code (unlock_fingerprint,
+    # unlock_face, unlock_phone_remote) rather than the _kit names, so both
+    # are reduced to the same short method the push path uses.
+    method = LOG_METHODS.get(method_code) or push_unlock_method(method_code) or method_code
     who = (log.get("unlock_name") or "").strip() or (log.get("nick_name") or "").strip()
     if method == "temporary":
         sn = temporary_slot(status.get("value"))
@@ -150,6 +193,8 @@ class TuyaLockCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.ha_opens: list[tuple[str, float, str]] = []
         # When the members of a lock were last fetched; 0 forces a fetch.
         self._members_at: dict[str, float] = {}
+        # Unlocks already announced from push: device_id -> [(method, time)].
+        self._pushed: dict[str, list[tuple[str, int]]] = {}
 
     def force_members(self, device_id: str | None = None) -> None:
         """Fetch the members again on the next refresh, after a change."""
@@ -262,9 +307,78 @@ class TuyaLockCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if device_id not in self.last_seen:
             self.last_seen[device_id] = newest
             return []
-        fresh = [u for u in unlocks if u["timestamp"] > self.last_seen[device_id]]
+        fresh = [
+            u
+            for u in unlocks
+            if u["timestamp"] > self.last_seen[device_id] and not self._already_pushed(device_id, u)
+        ]
         self.last_seen[device_id] = max(self.last_seen[device_id], newest)
         return list(reversed(fresh))
+
+    def _already_pushed(self, device_id: str, unlock: dict[str, Any]) -> bool:
+        """Whether a log entry is an unlock that push already announced."""
+        if unlock.get("source") == "push":
+            return False
+        return any(
+            method == unlock["method"] and abs(stamp - unlock["timestamp"]) <= PUSH_MATCH_WINDOW
+            for method, stamp in self._pushed.get(device_id, [])
+        )
+
+    def _who_from_push(self, device_id: str, method: str, value: Any) -> str:
+        """Name the person behind a pushed unlock from the data already held:
+        the member owning that fingerprint, PIN or card slot, the temporary
+        code's name, or the Home Assistant user for an app unlock."""
+        info = (self.data or {}).get(device_id, {})
+        if method == "temporary":
+            sn = None
+            try:
+                sn = int(value)
+            except (TypeError, ValueError):
+                sn = temporary_slot(value)
+            for code in info.get(DATA_CODES, []):
+                if sn is not None and code.get("sn") == sn:
+                    return code.get("name") or method
+            return method
+        for member in info.get(DATA_MEMBERS) or []:
+            for slot in member.get("methods", []):
+                if slot.get("type") == method and str(slot.get("sn")) == str(value):
+                    return member.get("name") or slot.get("name") or method
+        return method
+
+    @callback
+    def _unlock_from_push(self, device_id: str, code: str, value: Any, raw_time: Any) -> bool:
+        """Announce a pushed unlock at once instead of waiting for the log.
+
+        Tuya pushes the method and the slot within a second of the door
+        opening, while the log is written later and has been seen to come back
+        without the newest entries. The log refresh that follows still runs,
+        and the entry it brings is matched to this one rather than announced
+        twice.
+        """
+        method = push_unlock_method(code)
+        info = (self.data or {}).get(device_id)
+        if method is None or info is None or value in (None, False, "", 0):
+            return False
+        stamp = push_stamp(raw_time)
+        pushed = self._pushed.setdefault(device_id, [])
+        if any(m == method and abs(s - stamp) <= 5 for m, s in pushed):
+            return True  # the same report twice
+        who = self._who_from_push(device_id, method, value)
+        if method == "app" and (user := self._ha_user_for(device_id, stamp)):
+            who = f"{user} (Home Assistant)"
+        pushed.append((method, stamp))
+        del pushed[:-20]
+        unlock = {
+            "who": who,
+            "method": method,
+            "key": value,
+            "time": datetime.fromtimestamp(stamp).isoformat(timespec="seconds"),
+            "timestamp": stamp,
+            "source": "push",
+        }
+        info[DATA_UNLOCKS] = [unlock, *info.get(DATA_UNLOCKS, [])]
+        self.async_update_listeners()
+        return True
 
     # ------------------------------------------------------- call counting
 
@@ -372,12 +486,19 @@ class TuyaLockCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if device_id not in self.devices:
             return
         biz = message.get("bizCode")
-        if biz in ("online", "offline"):
-            self.devices[device_id].online = biz == "online"
+        # "online"/"offline" in the older protocol, deviceOnline/deviceOffline
+        # in the current one.
+        if biz in ("online", "offline", "deviceOnline", "deviceOffline"):
+            self.devices[device_id].online = biz in ("online", "deviceOnline")
             self.async_update_listeners()
             return
         refresh = False
-        for item in message.get("status") or []:
+        # Older messages carry a "status" list; devicePropertyMessage (what
+        # current locks send) carries the same items under bizData.properties,
+        # with "time" instead of "t".
+        biz_data = message.get("bizData") or {}
+        items = message.get("status") or biz_data.get("properties") or biz_data.get("status") or []
+        for item in items:
             code = str(item.get("code") or "")
             value = item.get("value")
             if code == "doorbell":
@@ -385,6 +506,8 @@ class TuyaLockCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             elif code == "alarm_lock":
                 async_dispatcher_send(self.hass, f"{SIGNAL_ALARM}_{device_id}", value)
             elif code.startswith("unlock_") or code in ("open_close", "door_opened", "lock_motor_state"):
+                stamp = item.get("t") or item.get("time") or message.get("t") or message.get("ts")
+                self._unlock_from_push(device_id, code, value, stamp)
                 refresh = True
         if refresh:
             self._refresh_after_push(device_id)
